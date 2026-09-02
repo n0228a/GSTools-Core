@@ -8,6 +8,54 @@
 use ndarray::{s, Array1, ArrayView1, ArrayView2};
 use rayon::prelude::{IntoParallelIterator, ParallelIterator};
 
+/// NumPy-compatible pairwise summation.
+///
+/// Replicates NumPy's `pairwise_sum` C kernel (`numpy/core/src/umath/loops_utils.h.src`)
+/// bit-for-bit: naive loop below 8 elements, an 8-way-unrolled accumulator
+/// block up to 128 elements, and recursive halving (rounded down to a
+/// multiple of 8) above that. This is *not* just "a" numerically stable
+/// summation — it is the exact algorithm behind `ndarray.sum(axis=...)`,
+/// chosen deliberately over `fold`'s naive left-to-right accumulation (or
+/// BLAS `dot`, whose order is vendor-specific) so that Rust's block-distance
+/// kernels are bit-identical to the Python reference's `.sum(axis=1)` calls.
+/// Left-to-right float addition is non-associative, so any other order can
+/// silently disagree by 1 ULP on otherwise-mathematically-tied candidates —
+/// invisible until such a tie changes which candidate the DS/DSBC scan
+/// selects as the winner (see the `mps-rust-integration` n_neighbors=30
+/// boundary-conditioning divergence this was written to fix).
+fn pairwise_sum(values: &[f64]) -> f64 {
+    let n = values.len();
+    if n < 8 {
+        let mut res = 0.0_f64;
+        for &v in values {
+            res += v;
+        }
+        res
+    } else if n <= 128 {
+        let mut r = [
+            values[0], values[1], values[2], values[3], values[4], values[5], values[6],
+            values[7],
+        ];
+        let mut i = 8;
+        while i < n - (n % 8) {
+            for j in 0..8 {
+                r[j] += values[i + j];
+            }
+            i += 8;
+        }
+        let mut res = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
+        while i < n {
+            res += values[i];
+            i += 1;
+        }
+        res
+    } else {
+        let mut n2 = n / 2;
+        n2 -= n2 % 8;
+        pairwise_sum(&values[..n2]) + pairwise_sum(&values[n2..])
+    }
+}
+
 #[inline]
 fn categorical_candidate_distance(
     base: i64,
@@ -16,14 +64,20 @@ fn categorical_candidate_distance(
     lag_flat: ArrayView1<'_, i64>,
     node_weights: ArrayView1<'_, f64>,
 ) -> f64 {
-    de_sim
+    let contrib: Vec<f64> = de_sim
         .iter()
         .zip(lag_flat.iter())
         .zip(node_weights.iter())
-        .fold(0.0_f64, |distance, ((&de_val, &lag), &weight)| {
+        .map(|((&de_val, &lag), &weight)| {
             let ti_val = ti_flat[(base + lag) as usize];
-            distance + if de_val != ti_val { weight } else { 0.0 }
+            if de_val != ti_val {
+                weight
+            } else {
+                0.0
+            }
         })
+        .collect();
+    pairwise_sum(&contrib)
 }
 
 #[inline]
@@ -34,26 +88,21 @@ fn categorical_masked_candidate_distance(
     lag_flat: ArrayView1<'_, i64>,
     node_weights: ArrayView1<'_, f64>,
 ) -> f64 {
-    let (mismatch, weight_sum) = de_sim
-        .iter()
-        .zip(lag_flat.iter())
-        .zip(node_weights.iter())
-        .fold(
-            (0.0_f64, 0.0_f64),
-            |(mismatch, weight_sum), ((&de_val, &lag), &weight)| {
-                let ti_val = ti_flat[(base + lag) as usize];
-                if ti_val.is_nan() {
-                    (mismatch, weight_sum)
-                } else {
-                    (
-                        mismatch + if de_val != ti_val { weight } else { 0.0 },
-                        weight_sum + weight,
-                    )
-                }
-            },
-        );
+    let mut mismatch: Vec<f64> = Vec::with_capacity(de_sim.len());
+    let mut weight_contrib: Vec<f64> = Vec::with_capacity(de_sim.len());
+    for ((&de_val, &lag), &weight) in de_sim.iter().zip(lag_flat.iter()).zip(node_weights.iter()) {
+        let ti_val = ti_flat[(base + lag) as usize];
+        if ti_val.is_nan() {
+            mismatch.push(0.0);
+            weight_contrib.push(0.0);
+        } else {
+            mismatch.push(if de_val != ti_val { weight } else { 0.0 });
+            weight_contrib.push(weight);
+        }
+    }
+    let weight_sum = pairwise_sum(&weight_contrib);
     if weight_sum > 0.0 {
-        mismatch / weight_sum
+        pairwise_sum(&mismatch) / weight_sum
     } else {
         f64::INFINITY
     }

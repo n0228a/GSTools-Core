@@ -47,9 +47,5 @@ ndarray-rand = "0.16"
 name = "main"
 harness = false
 
-[[bench]]
-name = "mps"
-harness = false
-
 [package.metadata.docs.rs]
 rustdoc-args = ["--html-in-header", "katex-header.html"]
