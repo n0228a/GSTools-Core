@@ -821,6 +821,7 @@ pub fn scan_node_categorical(
     start: usize,
     max_scan: usize,
     threshold: f64,
+    positions: Option<ArrayView1<'_, i64>>,
     de_sim: ArrayView1<'_, f64>,
     ti_flat: ArrayView1<'_, f64>,
     ti_strides: ArrayView1<'_, i64>,
@@ -841,8 +842,28 @@ pub fn scan_node_categorical(
     let mut best_d = f64::INFINITY;
     let mut best_coords: Option<Array1<i64>> = None;
 
+    // A malformed explicit position order (too short, or containing an
+    // out-of-window value) must fail closed via `None` rather than panic
+    // (this crate builds with `panic = "abort"`, so an out-of-bounds index
+    // panic would SIGABRT the whole Python interpreter) or silently read
+    // out of bounds via a bad `as usize` cast.
+    if let Some(explicit) = positions {
+        if explicit.len() < max_scan {
+            return None;
+        }
+    }
+
     for k in 0..max_scan {
-        let pos = (start + k) % win_size;
+        let pos = match positions {
+            Some(explicit) => {
+                let raw = explicit[k]; // length already checked above, safe to index
+                if raw < 0 || raw as usize >= win_size {
+                    return None; // malformed position — fail closed, not silently wrong
+                }
+                raw as usize
+            }
+            None => (start + k) % win_size,
+        };
         // Decode flat window position into dim-D TI coordinates
         let mut coords = Array1::<i64>::zeros(dim);
         let mut rem = pos;
@@ -880,9 +901,9 @@ pub fn scan_node_categorical(
     best_coords
 }
 
-const METRIC_CATEGORICAL: i64 = 0;
-const METRIC_LP: i64 = 1;
-const METRIC_VARIATION: i64 = 2;
+pub(crate) const METRIC_CATEGORICAL: i64 = 0;
+pub(crate) const METRIC_LP: i64 = 1;
+pub(crate) const METRIC_VARIATION: i64 = 2;
 
 #[allow(clippy::too_many_arguments)]
 fn continuous_candidate_distance(
@@ -1019,6 +1040,73 @@ fn variation_candidate_distance(
     }
 }
 
+/// Exact weighted multivariate distance of one TI candidate (the arithmetic `scan_node` uses).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn candidate_distance(
+    base: i64,
+    ti_flat: ArrayView2<'_, f64>,
+    active_ti_rows: ArrayView1<'_, i64>,
+    event_offsets: ArrayView1<'_, i64>,
+    de_sim: ArrayView1<'_, f64>,
+    lag_flat: ArrayView1<'_, i64>,
+    node_weights: ArrayView1<'_, f64>,
+    variable_weights: ArrayView1<'_, f64>,
+    metric_kinds: ArrayView1<'_, i64>,
+    has_nan: ArrayView1<'_, u8>,
+    d_max: ArrayView1<'_, f64>,
+    p_norm: ArrayView1<'_, f64>,
+    active_weight_total: f64,
+) -> f64 {
+    let mut distance = 0.0_f64;
+    for variable in 0..active_ti_rows.len() {
+        let event_start = event_offsets[variable] as usize;
+        let event_end = event_offsets[variable + 1] as usize;
+        let de_var = de_sim.slice(s![event_start..event_end]);
+        let lag_var = lag_flat.slice(s![event_start..event_end]);
+        let weight_var = node_weights.slice(s![event_start..event_end]);
+        let ti_var = ti_flat.row(active_ti_rows[variable] as usize);
+        let masked = has_nan[variable] != 0;
+        let variable_distance = match metric_kinds[variable] {
+            METRIC_CATEGORICAL => {
+                if masked {
+                    categorical_masked_candidate_distance(
+                        base, de_var, ti_var, lag_var, weight_var,
+                    )
+                } else {
+                    categorical_candidate_distance(base, de_var, ti_var, lag_var, weight_var)
+                }
+            }
+            METRIC_LP => continuous_candidate_distance(
+                base,
+                de_var,
+                ti_var,
+                lag_var,
+                weight_var,
+                d_max[variable],
+                p_norm[variable],
+                masked,
+            ),
+            METRIC_VARIATION => variation_candidate_distance(
+                base,
+                de_var,
+                ti_var,
+                lag_var,
+                weight_var,
+                d_max[variable],
+                p_norm[variable],
+                masked,
+            ),
+            _ => f64::INFINITY,
+        };
+        distance += variable_weights[variable] * variable_distance;
+    }
+    if active_weight_total > 0.0 && active_weight_total < 1.0 {
+        distance /= active_weight_total;
+    }
+    distance
+}
+
 /// Full serial DSBC/DS scan for one node with any supported variable mixture.
 ///
 /// Candidate order, threshold acceptance, first-in-scan-order tie handling,
@@ -1066,6 +1154,7 @@ pub fn scan_node(
     start: usize,
     max_scan: usize,
     threshold: f64,
+    positions: Option<ArrayView1<'_, i64>>,
     ti_flat: ArrayView2<'_, f64>,
     ti_strides: ArrayView1<'_, i64>,
     active_ti_rows: ArrayView1<'_, i64>,
@@ -1094,8 +1183,28 @@ pub fn scan_node(
     let mut best_distance = f64::INFINITY;
     let mut best_coords: Option<Vec<i64>> = None;
 
+    // A malformed explicit position order (too short, or containing an
+    // out-of-window value) must fail closed via `None` rather than panic
+    // (this crate builds with `panic = "abort"`, so an out-of-bounds index
+    // panic would SIGABRT the whole Python interpreter) or silently read
+    // out of bounds via a bad `as usize` cast.
+    if let Some(explicit) = positions {
+        if explicit.len() < max_scan {
+            return None;
+        }
+    }
+
     for scan_index in 0..max_scan {
-        let position = (start + scan_index) % win_size;
+        let position = match positions {
+            Some(explicit) => {
+                let raw = explicit[scan_index]; // length already checked above, safe to index
+                if raw < 0 || raw as usize >= win_size {
+                    return None; // malformed position — fail closed, not silently wrong
+                }
+                raw as usize
+            }
+            None => (start + scan_index) % win_size,
+        };
         let mut coords = vec![0_i64; dim];
         let mut remainder = position;
         for axis in 0..dim {
@@ -1117,52 +1226,21 @@ pub fn scan_node(
             continue;
         }
 
-        let mut distance = 0.0_f64;
-        for variable in 0..active_ti_rows.len() {
-            let event_start = event_offsets[variable] as usize;
-            let event_end = event_offsets[variable + 1] as usize;
-            let de_var = de_sim.slice(s![event_start..event_end]);
-            let lag_var = lag_flat.slice(s![event_start..event_end]);
-            let weight_var = node_weights.slice(s![event_start..event_end]);
-            let ti_var = ti_flat.row(active_ti_rows[variable] as usize);
-            let masked = has_nan[variable] != 0;
-            let variable_distance = match metric_kinds[variable] {
-                METRIC_CATEGORICAL => {
-                    if masked {
-                        categorical_masked_candidate_distance(
-                            base, de_var, ti_var, lag_var, weight_var,
-                        )
-                    } else {
-                        categorical_candidate_distance(base, de_var, ti_var, lag_var, weight_var)
-                    }
-                }
-                METRIC_LP => continuous_candidate_distance(
-                    base,
-                    de_var,
-                    ti_var,
-                    lag_var,
-                    weight_var,
-                    d_max[variable],
-                    p_norm[variable],
-                    masked,
-                ),
-                METRIC_VARIATION => variation_candidate_distance(
-                    base,
-                    de_var,
-                    ti_var,
-                    lag_var,
-                    weight_var,
-                    d_max[variable],
-                    p_norm[variable],
-                    masked,
-                ),
-                _ => f64::INFINITY,
-            };
-            distance += variable_weights[variable] * variable_distance;
-        }
-        if active_weight_total > 0.0 && active_weight_total < 1.0 {
-            distance /= active_weight_total;
-        }
+        let distance = candidate_distance(
+            base,
+            ti_flat,
+            active_ti_rows,
+            event_offsets,
+            de_sim,
+            lag_flat,
+            node_weights,
+            variable_weights,
+            metric_kinds,
+            has_nan,
+            d_max,
+            p_norm,
+            active_weight_total,
+        );
 
         if (dsbc && distance <= 0.0) || (!dsbc && distance < threshold) {
             return Some(Array1::from_vec(coords));
@@ -2163,6 +2241,7 @@ mod tests {
             0,
             4,
             0.0,
+            None,
             ti_flat.view(),
             ti_strides.view(),
             active_rows.view(),
@@ -2206,6 +2285,7 @@ mod tests {
             0,
             2,
             0.5,
+            None,
             ti_flat.view(),
             ti_strides.view(),
             active_rows.view(),
@@ -2249,6 +2329,7 @@ mod tests {
             1,
             2,
             0.0,
+            None,
             ti_flat.view(),
             ti_strides.view(),
             active_rows.view(),
@@ -2292,6 +2373,7 @@ mod tests {
             0,
             3,
             0.0,
+            None,
             ti_flat.view(),
             ti_strides.view(),
             active_rows.view(),
@@ -2317,6 +2399,7 @@ mod tests {
             0,
             3,
             0.0,
+            None,
             all_invalid_ti.view(),
             ti_strides.view(),
             active_rows.view(),
@@ -2365,6 +2448,7 @@ mod tests {
                 0,
                 3,
                 0.0,
+                None,
                 ti_flat.view(),
                 ti_strides.view(),
                 active_rows.view(),
@@ -2409,6 +2493,7 @@ mod tests {
             0,
             2,
             0.0,
+            None,
             ti_flat.view(),
             ti_strides.view(),
             active_rows.view(),
@@ -2429,6 +2514,200 @@ mod tests {
     }
 
     #[test]
+    fn scan_node_honours_explicit_positions() {
+        let lo = array![0_i64];
+        let win_shape = array![4_i64];
+        let ti_flat = array![[0.0, 1.0, 1.0, 0.0]];
+        let ti_strides = array![1_i64];
+        let active_rows = array![0_i64];
+        let event_offsets = array![0_i64, 1_i64];
+        let de_sim = array![1.0];
+        let lag_flat = array![0_i64];
+        let node_weights = array![1.0];
+        let variable_weights = array![1.0];
+        let metric_kinds = array![0_i64];
+        let has_nan = array![0_u8];
+        let d_max = array![1.0];
+        let p_norm = array![1.0];
+        let target_rows = array![0_i64];
+        let positions = array![3_i64, 2_i64, 1_i64, 0_i64];
+
+        let call = |explicit: Option<ArrayView1<'_, i64>>| {
+            scan_node(
+                lo.view(),
+                win_shape.view(),
+                0,
+                4,
+                0.0,
+                explicit,
+                ti_flat.view(),
+                ti_strides.view(),
+                active_rows.view(),
+                event_offsets.view(),
+                de_sim.view(),
+                lag_flat.view(),
+                node_weights.view(),
+                variable_weights.view(),
+                metric_kinds.view(),
+                has_nan.view(),
+                d_max.view(),
+                p_norm.view(),
+                target_rows.view(),
+                false,
+            )
+            .expect("match")
+        };
+
+        assert_eq!(call(None)[0], 1);
+        assert_eq!(call(Some(positions.view()))[0], 2);
+    }
+
+    #[test]
+    fn scan_node_rejects_malformed_positions() {
+        let lo = array![0_i64];
+        let win_shape = array![4_i64];
+        let ti_flat = array![[0.0, 1.0, 1.0, 0.0]];
+        let ti_strides = array![1_i64];
+        let active_rows = array![0_i64];
+        let event_offsets = array![0_i64, 1_i64];
+        let de_sim = array![1.0];
+        let lag_flat = array![0_i64];
+        let node_weights = array![1.0];
+        let variable_weights = array![1.0];
+        let metric_kinds = array![0_i64];
+        let has_nan = array![0_u8];
+        let d_max = array![1.0];
+        let p_norm = array![1.0];
+        let target_rows = array![0_i64];
+
+        let call = |explicit: ArrayView1<'_, i64>| {
+            scan_node(
+                lo.view(),
+                win_shape.view(),
+                0,
+                4,
+                0.0,
+                Some(explicit),
+                ti_flat.view(),
+                ti_strides.view(),
+                active_rows.view(),
+                event_offsets.view(),
+                de_sim.view(),
+                lag_flat.view(),
+                node_weights.view(),
+                variable_weights.view(),
+                metric_kinds.view(),
+                has_nan.view(),
+                d_max.view(),
+                p_norm.view(),
+                target_rows.view(),
+                false,
+            )
+        };
+
+        // Too short: only 3 entries for max_scan = 4.
+        let too_short = array![3_i64, 2_i64, 1_i64];
+        assert_eq!(call(too_short.view()), None);
+
+        // Out-of-window value (win_size = 4, so 4 and up are invalid). Put it
+        // first so an earlier exact match can't return before it is reached.
+        let out_of_range = array![4_i64, 0_i64, 1_i64, 2_i64];
+        assert_eq!(call(out_of_range.view()), None);
+
+        // Negative value, likewise placed first.
+        let negative = array![-1_i64, 0_i64, 1_i64, 2_i64];
+        assert_eq!(call(negative.view()), None);
+    }
+
+    #[test]
+    fn scan_node_cat_honours_explicit_positions() {
+        // 1-D TI [0, 1, 1, 0]; window is the whole TI; the data event is a
+        // single lag 0 with value 1.0, so candidates 1 and 2 match exactly.
+        // Sequential from start=0 finds index 1 first. An explicit order
+        // that visits 2 before 1 must return 2 instead.
+        let lo = array![0_i64];
+        let win_shape = array![4_i64];
+        let de_sim = array![1.0];
+        let ti_flat = array![0.0, 1.0, 1.0, 0.0];
+        let ti_strides = array![1_i64];
+        let lag_flat = array![0_i64];
+        let node_weights = array![1.0];
+        let positions = array![3_i64, 2_i64, 1_i64, 0_i64];
+
+        let sequential = scan_node_categorical(
+            lo.view(),
+            win_shape.view(),
+            0,
+            4,
+            0.0,
+            None,
+            de_sim.view(),
+            ti_flat.view(),
+            ti_strides.view(),
+            lag_flat.view(),
+            node_weights.view(),
+        )
+        .expect("sequential match");
+        assert_eq!(sequential[0], 1);
+
+        let explicit = scan_node_categorical(
+            lo.view(),
+            win_shape.view(),
+            0,
+            4,
+            0.0,
+            Some(positions.view()),
+            de_sim.view(),
+            ti_flat.view(),
+            ti_strides.view(),
+            lag_flat.view(),
+            node_weights.view(),
+        )
+        .expect("explicit match");
+        assert_eq!(explicit[0], 2);
+    }
+
+    #[test]
+    fn scan_node_cat_rejects_malformed_positions() {
+        let lo = array![0_i64];
+        let win_shape = array![4_i64];
+        let de_sim = array![1.0];
+        let ti_flat = array![0.0, 1.0, 1.0, 0.0];
+        let ti_strides = array![1_i64];
+        let lag_flat = array![0_i64];
+        let node_weights = array![1.0];
+
+        let call = |explicit: ArrayView1<'_, i64>| {
+            scan_node_categorical(
+                lo.view(),
+                win_shape.view(),
+                0,
+                4,
+                0.0,
+                Some(explicit),
+                de_sim.view(),
+                ti_flat.view(),
+                ti_strides.view(),
+                lag_flat.view(),
+                node_weights.view(),
+            )
+        };
+
+        // Too short: only 3 entries for max_scan = 4.
+        let too_short = array![3_i64, 2_i64, 1_i64];
+        assert_eq!(call(too_short.view()), None);
+
+        // Out-of-window value (win_size = 4, so 4 and up are invalid). Put it
+        // first so an earlier exact match can't return before it is reached.
+        let out_of_range = array![4_i64, 0_i64, 1_i64, 2_i64];
+        assert_eq!(call(out_of_range.view()), None);
+
+        // Negative value, likewise placed first.
+        let negative = array![-1_i64, 0_i64, 1_i64, 2_i64];
+        assert_eq!(call(negative.view()), None);
+    }
+
+    #[test]
     fn scan_node_cat_finds_exact_match() {
         // TI (1D): [1,2,3,2,1], window lo=[0], shape=[5], de=[2], lag=[0], w=[1.0]
         // DSBC: first exact match at scan position 1 (ti[1]=2) → return [1]
@@ -2445,6 +2724,7 @@ mod tests {
             0,
             5,
             0.0,
+            None,
             de_sim.view(),
             ti_flat.view(),
             ti_strides.view(),
@@ -2471,6 +2751,7 @@ mod tests {
             0,
             3,
             0.0,
+            None,
             de_sim.view(),
             ti_flat.view(),
             ti_strides.view(),
@@ -2498,6 +2779,7 @@ mod tests {
             0,
             3,
             0.6,
+            None,
             de_sim.view(),
             ti_flat.view(),
             ti_strides.view(),
@@ -2525,6 +2807,7 @@ mod tests {
             0,
             2,
             0.0,
+            None,
             de_sim.view(),
             ti_flat.view(),
             ti_strides.view(),

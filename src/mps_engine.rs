@@ -60,7 +60,7 @@ impl Event {
     }
 }
 
-struct NodeResult {
+pub(crate) struct NodeResult {
     flat: usize,
     values: Vec<(usize, f64)>,
     strict_fallback_count: usize,
@@ -96,6 +96,7 @@ fn build_neighbor_cache(
     conditioned: ArrayView2<'_, u8>,
     n_neighbors: ArrayView1<'_, i64>,
     max_radius: ArrayView1<'_, f64>,
+    post_pass: bool,
 ) -> Vec<CachedNode> {
     let variable_count = conditioned.nrows();
     let sg_size = sim_shape.iter().product::<i64>() as usize;
@@ -119,11 +120,14 @@ fn build_neighbor_cache(
     }
 
     let mut levels = vec![0_usize; path.nrows()];
+    // Post pass: level floor from earlier nodes that read this node's old value.
+    let mut reader_level = vec![0_usize; path.nrows()];
     let mut cache = Vec::with_capacity(path.nrows());
     for node in 0..path.nrows() {
         let coords = path.row(node);
         let mut by_variable = Vec::with_capacity(variable_count);
-        let mut level = 0_usize;
+        let mut level = reader_level[node];
+        let mut later_readers: Vec<usize> = Vec::new();
         for variable in 0..variable_count {
             let radius_sq = if max_radius[variable].is_finite() {
                 Some(max_radius[variable] * max_radius[variable])
@@ -154,9 +158,11 @@ fn build_neighbor_cache(
                 }
                 let flat = flat_index(&candidate, &strides);
                 let dependency = path_maps[variable][flat];
-                if dependency == -1 || dependency < node as i64 {
-                    if dependency >= 0 {
+                if post_pass || dependency == -1 || dependency < node as i64 {
+                    if dependency >= 0 && dependency < node as i64 {
                         level = level.max(levels[dependency as usize] + 1);
+                    } else if post_pass && dependency > node as i64 {
+                        later_readers.push(dependency as usize);
                     }
                     selected.push(Neighbor {
                         flat,
@@ -170,6 +176,9 @@ fn build_neighbor_cache(
             by_variable.push(selected);
         }
         levels[node] = level;
+        for dependency in later_readers {
+            reader_level[dependency] = reader_level[dependency].max(level + 1);
+        }
         cache.push(CachedNode { by_variable, level });
     }
     cache
@@ -399,8 +408,89 @@ fn fallback_result(
     }
 }
 
+/// Exact arguments of one `scan_node` call (owned).
+pub(crate) struct ScanArgs {
+    pub win_lo: Vec<i64>,
+    pub win_shape: Vec<i64>,
+    pub start: usize,
+    pub max_scan: usize,
+    pub threshold: f64,
+    pub ti_strides: Vec<i64>,
+    pub active_rows: Vec<i64>,
+    pub event_offsets: Vec<i64>,
+    pub de_sim: Vec<f64>,
+    pub lag_flat: Vec<i64>,
+    pub node_weights: Vec<f64>,
+    pub variable_weights: Vec<f64>,
+    pub metric_kinds: Vec<i64>,
+    pub has_nan: Vec<u8>,
+    pub d_max: Vec<f64>,
+    pub p_norm: Vec<f64>,
+    pub target_rows: Vec<i64>,
+    pub check_centers: bool,
+}
+
+impl ScanArgs {
+    /// Run the CPU scan (EXPERIMENT: f32 probe when `GSTOOLS_MPS_F32_ONLY=1`).
+    pub(crate) fn scan_cpu(&self, ti: ArrayView2<'_, f64>) -> Option<Array1<i64>> {
+        if crate::mps_f32_probe::enabled() {
+            crate::mps_f32_probe::scan_f32(self, ti)
+        } else if crate::mps_f32_probe::diag_enabled() {
+            let exact = self.scan_f64(ti);
+            let approx = crate::mps_f32_probe::scan_f32(self, ti);
+            crate::mps_f32_probe::record_comparison(self, ti, &exact, &approx);
+            exact
+        } else {
+            self.scan_f64(ti)
+        }
+    }
+
+    /// Run the exact f64 `scan_node` on these arguments.
+    pub(crate) fn scan_f64(&self, ti: ArrayView2<'_, f64>) -> Option<Array1<i64>> {
+        scan_node(
+            ArrayView1::from(&self.win_lo[..]),
+            ArrayView1::from(&self.win_shape[..]),
+            self.start,
+            self.max_scan,
+            self.threshold,
+            None,
+            ti,
+            ArrayView1::from(&self.ti_strides[..]),
+            ArrayView1::from(&self.active_rows[..]),
+            ArrayView1::from(&self.event_offsets[..]),
+            ArrayView1::from(&self.de_sim[..]),
+            ArrayView1::from(&self.lag_flat[..]),
+            ArrayView1::from(&self.node_weights[..]),
+            ArrayView1::from(&self.variable_weights[..]),
+            ArrayView1::from(&self.metric_kinds[..]),
+            ArrayView1::from(&self.has_nan[..]),
+            ArrayView1::from(&self.d_max[..]),
+            ArrayView1::from(&self.p_norm[..]),
+            ArrayView1::from(&self.target_rows[..]),
+            self.check_centers,
+        )
+    }
+}
+
+/// A node that still needs its TI scan; `args` is what `scan_node` receives.
+pub(crate) struct ScanJob {
+    pub args: ScanArgs,
+    node_flat: usize,
+    targets: Vec<usize>,
+    events: Vec<Event>,
+    strict_fallback_count: usize,
+    collapsed_lag_count: usize,
+}
+
+/// Either a finished node or one that needs its TI scan.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum Prepared {
+    Done(NodeResult),
+    Scan(ScanJob),
+}
+
 #[allow(clippy::too_many_arguments)]
-fn simulate_node(
+fn prepare_node(
     node: usize,
     cached: &CachedNode,
     fields: ArrayView2<'_, f64>,
@@ -419,24 +509,29 @@ fn simulate_node(
     p_norm: ArrayView1<'_, f64>,
     threshold: f64,
     scan_fraction: f64,
-    distance_power: f64,
-    cond_weight: f64,
+    distance_power: ArrayView1<'_, f64>,
+    cond_weight: ArrayView1<'_, f64>,
     partial_boundary: bool,
     finite_all: &[usize],
     ti_has_nan: bool,
-) -> NodeResult {
+    post_pass: bool,
+) -> Prepared {
     let ti_strides = c_strides(ti_shape);
     let sim_strides = c_strides(sim_shape);
     let node_coords = path.row(node);
     let node_flat = flat_index_iter(node_coords.iter().copied(), &sim_strides);
     let targets: Vec<usize> = (0..fields.nrows())
-        .filter(|&variable| fields[(variable, node_flat)].is_nan())
+        .filter(|&variable| {
+            fields[(variable, node_flat)].is_nan()
+                || (post_pass && conditioned[(variable, node_flat)] == 0)
+        })
         .collect();
 
     let mut events = Vec::with_capacity(fields.nrows());
     let mut collapsed_lag_count = 0_usize;
     for variable in 0..fields.nrows() {
-        let collocated = !fields[(variable, node_flat)].is_nan();
+        let collocated = !fields[(variable, node_flat)].is_nan()
+            && (!post_pass || conditioned[(variable, node_flat)] != 0);
         let capacity = cached.by_variable[variable].len() + usize::from(collocated);
         let mut event = Event {
             values: Vec::with_capacity(capacity),
@@ -491,7 +586,7 @@ fn simulate_node(
             0,
         );
         result.collapsed_lag_count = collapsed_lag_count;
-        return result;
+        return Prepared::Done(result);
     }
 
     let mut win_lo = vec![0_i64; ti_shape.len()];
@@ -516,7 +611,7 @@ fn simulate_node(
                 strict_fallback_count,
             );
             result.collapsed_lag_count = collapsed_lag_count;
-            return result;
+            return Prepared::Done(result);
         };
         event.truncate(keep);
         for axis in 0..ti_shape.len() {
@@ -538,7 +633,7 @@ fn simulate_node(
             strict_fallback_count,
         );
         result.collapsed_lag_count = collapsed_lag_count;
-        return result;
+        return Prepared::Done(result);
     }
 
     let active: Vec<usize> = (0..events.len())
@@ -561,8 +656,8 @@ fn simulate_node(
         node_weights.extend(compute_node_weights(
             &event.lag_norms,
             &event.conditioned,
-            distance_power,
-            cond_weight,
+            distance_power[variable],
+            cond_weight[variable],
         ));
         event_offsets.push(de_sim.len() as i64);
     }
@@ -577,36 +672,66 @@ fn simulate_node(
     let max_scan = 1_usize.max(win_size.min((scan_fraction * ti_size as f64) as usize));
     let start = (u_start[node] * win_size as f64) as usize;
 
-    let active_rows = Array1::from_iter(active.iter().map(|&value| value as i64));
-    let active_variable_weights =
-        Array1::from_iter(active.iter().map(|&value| variable_weights[value]));
-    let active_metrics = Array1::from_iter(active.iter().map(|&value| metric_kinds[value]));
-    let active_has_nan = Array1::from_iter(active.iter().map(|&value| has_nan[value]));
-    let active_d_max = Array1::from_iter(active.iter().map(|&value| d_max[value]));
-    let active_p_norm = Array1::from_iter(active.iter().map(|&value| p_norm[value]));
-    let target_rows = Array1::from_iter(targets.iter().map(|&value| value as i64));
+    let active_rows: Vec<i64> = active.iter().map(|&value| value as i64).collect();
+    let active_variable_weights: Vec<f64> =
+        active.iter().map(|&value| variable_weights[value]).collect();
+    let active_metrics: Vec<i64> = active.iter().map(|&value| metric_kinds[value]).collect();
+    let active_has_nan: Vec<u8> = active.iter().map(|&value| has_nan[value]).collect();
+    let active_d_max: Vec<f64> = active.iter().map(|&value| d_max[value]).collect();
+    let active_p_norm: Vec<f64> = active.iter().map(|&value| p_norm[value]).collect();
+    let target_rows: Vec<i64> = targets.iter().map(|&value| value as i64).collect();
 
-    let anchor = scan_node(
-        Array1::from_vec(win_lo).view(),
-        Array1::from_vec(win_shape).view(),
-        start,
-        max_scan,
-        threshold,
-        ti,
-        Array1::from_vec(ti_strides.clone()).view(),
-        active_rows.view(),
-        Array1::from_vec(event_offsets).view(),
-        Array1::from_vec(de_sim).view(),
-        Array1::from_vec(lag_flat).view(),
-        Array1::from_vec(node_weights).view(),
-        active_variable_weights.view(),
-        active_metrics.view(),
-        active_has_nan.view(),
-        active_d_max.view(),
-        active_p_norm.view(),
-        target_rows.view(),
-        ti_has_nan,
-    );
+    Prepared::Scan(ScanJob {
+        args: ScanArgs {
+            win_lo,
+            win_shape,
+            start,
+            max_scan,
+            threshold,
+            ti_strides,
+            active_rows,
+            event_offsets,
+            de_sim,
+            lag_flat,
+            node_weights,
+            variable_weights: active_variable_weights,
+            metric_kinds: active_metrics,
+            has_nan: active_has_nan,
+            d_max: active_d_max,
+            p_norm: active_p_norm,
+            target_rows,
+            check_centers: ti_has_nan,
+        },
+        node_flat,
+        targets,
+        events,
+        strict_fallback_count,
+        collapsed_lag_count,
+    })
+}
+
+/// Retrieve the simulated values of a scanned node from its TI anchor.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_node(
+    job: ScanJob,
+    anchor: Option<Array1<i64>>,
+    node: usize,
+    ti: ArrayView2<'_, f64>,
+    ti_shape: ArrayView1<'_, i64>,
+    u_fallback: ArrayView2<'_, f64>,
+    metric_kinds: ArrayView1<'_, i64>,
+    finite_all: &[usize],
+    ti_has_nan: bool,
+) -> NodeResult {
+    let ScanJob {
+        args,
+        node_flat,
+        targets,
+        events,
+        strict_fallback_count,
+        collapsed_lag_count,
+    } = job;
+    let ti_strides = args.ti_strides;
     let Some(anchor) = anchor else {
         let mut result = fallback_result(
             node,
@@ -659,6 +784,278 @@ fn simulate_node(
     }
 }
 
+
+#[allow(clippy::too_many_arguments)]
+fn simulate_node(
+    node: usize,
+    cached: &CachedNode,
+    fields: ArrayView2<'_, f64>,
+    ti: ArrayView2<'_, f64>,
+    ti_shape: ArrayView1<'_, i64>,
+    sim_shape: ArrayView1<'_, i64>,
+    path: ArrayView2<'_, i64>,
+    lag_matrices: ArrayView3<'_, f64>,
+    u_start: ArrayView1<'_, f64>,
+    u_fallback: ArrayView2<'_, f64>,
+    conditioned: ArrayView2<'_, u8>,
+    variable_weights: ArrayView1<'_, f64>,
+    metric_kinds: ArrayView1<'_, i64>,
+    has_nan: ArrayView1<'_, u8>,
+    d_max: ArrayView1<'_, f64>,
+    p_norm: ArrayView1<'_, f64>,
+    threshold: f64,
+    scan_fraction: f64,
+    distance_power: ArrayView1<'_, f64>,
+    cond_weight: ArrayView1<'_, f64>,
+    partial_boundary: bool,
+    finite_all: &[usize],
+    ti_has_nan: bool,
+    post_pass: bool,
+) -> NodeResult {
+    match prepare_node(
+        node,
+        cached,
+        fields,
+        ti,
+        ti_shape,
+        sim_shape,
+        path,
+        lag_matrices,
+        u_start,
+        u_fallback,
+        conditioned,
+        variable_weights,
+        metric_kinds,
+        has_nan,
+        d_max,
+        p_norm,
+        threshold,
+        scan_fraction,
+        distance_power,
+        cond_weight,
+        partial_boundary,
+        finite_all,
+        ti_has_nan,
+        post_pass,
+    ) {
+        Prepared::Done(result) => result,
+        Prepared::Scan(job) => {
+            let anchor = job.args.scan_cpu(ti);
+            finish_node(
+                job,
+                anchor,
+                node,
+                ti,
+                ti_shape,
+                u_fallback,
+                metric_kinds,
+                finite_all,
+                ti_has_nan,
+            )
+        }
+    }
+}
+
+/// Compute every node of one dependency level (in `ready` order).
+#[allow(clippy::too_many_arguments)]
+fn run_level(
+    ready: &[usize],
+    cache: &[CachedNode],
+    fields: ArrayView2<'_, f64>,
+    ti: ArrayView2<'_, f64>,
+    ti_shape: ArrayView1<'_, i64>,
+    sim_shape: ArrayView1<'_, i64>,
+    path: ArrayView2<'_, i64>,
+    lag_matrices: ArrayView3<'_, f64>,
+    u_start: ArrayView1<'_, f64>,
+    u_fallback: ArrayView2<'_, f64>,
+    conditioned: ArrayView2<'_, u8>,
+    variable_weights: ArrayView1<'_, f64>,
+    metric_kinds: ArrayView1<'_, i64>,
+    has_nan: ArrayView1<'_, u8>,
+    d_max: ArrayView1<'_, f64>,
+    p_norm: ArrayView1<'_, f64>,
+    threshold: f64,
+    scan_fraction: f64,
+    distance_power: ArrayView1<'_, f64>,
+    cond_weight: ArrayView1<'_, f64>,
+    partial_boundary: bool,
+    finite_all: &[usize],
+    ti_has_nan: bool,
+    post_pass: bool,
+    pool: Option<&ThreadPool>,
+) -> Vec<NodeResult> {
+    let calculate = |node: &usize| {
+        simulate_node(
+            *node,
+            &cache[*node],
+            fields,
+            ti,
+            ti_shape,
+            sim_shape,
+            path,
+            lag_matrices,
+            u_start,
+            u_fallback,
+            conditioned,
+            variable_weights,
+            metric_kinds,
+            has_nan,
+            d_max,
+            p_norm,
+            threshold,
+            scan_fraction,
+            distance_power,
+            cond_weight,
+            partial_boundary,
+            finite_all,
+            ti_has_nan,
+            post_pass,
+        )
+    };
+    if let Some(pool) = pool {
+        pool.install(|| ready.par_iter().map(calculate).collect())
+    } else {
+        ready.iter().map(calculate).collect()
+    }
+}
+
+/// [`run_level`] with the TI scans of large levels batched on the GPU.
+///
+/// Prepare and finish are unchanged (Rayon); only eligible scans of a level with
+/// enough scan work go through [`crate::mps_gpu::GpuScanner::scan_batch`], whose
+/// anchors equal `scan_cpu`. Results stay in `ready` order.
+#[cfg(feature = "gpu")]
+#[allow(clippy::too_many_arguments)]
+fn run_level_gpu(
+    ready: &[usize],
+    cache: &[CachedNode],
+    fields: ArrayView2<'_, f64>,
+    ti: ArrayView2<'_, f64>,
+    ti_shape: ArrayView1<'_, i64>,
+    sim_shape: ArrayView1<'_, i64>,
+    path: ArrayView2<'_, i64>,
+    lag_matrices: ArrayView3<'_, f64>,
+    u_start: ArrayView1<'_, f64>,
+    u_fallback: ArrayView2<'_, f64>,
+    conditioned: ArrayView2<'_, u8>,
+    variable_weights: ArrayView1<'_, f64>,
+    metric_kinds: ArrayView1<'_, i64>,
+    has_nan: ArrayView1<'_, u8>,
+    d_max: ArrayView1<'_, f64>,
+    p_norm: ArrayView1<'_, f64>,
+    threshold: f64,
+    scan_fraction: f64,
+    distance_power: ArrayView1<'_, f64>,
+    cond_weight: ArrayView1<'_, f64>,
+    partial_boundary: bool,
+    finite_all: &[usize],
+    ti_has_nan: bool,
+    post_pass: bool,
+    pool: Option<&ThreadPool>,
+    scanner: &mut crate::mps_gpu::GpuScanner,
+    min_work: f64,
+) -> Vec<NodeResult> {
+    use rayon::prelude::IntoParallelIterator;
+    let prepare = |node: &usize| {
+        prepare_node(
+            *node,
+            &cache[*node],
+            fields,
+            ti,
+            ti_shape,
+            sim_shape,
+            path,
+            lag_matrices,
+            u_start,
+            u_fallback,
+            conditioned,
+            variable_weights,
+            metric_kinds,
+            has_nan,
+            d_max,
+            p_norm,
+            threshold,
+            scan_fraction,
+            distance_power,
+            cond_weight,
+            partial_boundary,
+            finite_all,
+            ti_has_nan,
+            post_pass,
+        )
+    };
+    let prepared: Vec<Prepared> = match pool {
+        Some(pool) => pool.install(|| ready.par_iter().map(prepare).collect()),
+        None => ready.iter().map(prepare).collect(),
+    };
+
+    let eligible: Vec<usize> = prepared
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| match item {
+            Prepared::Scan(job) if scanner.eligible(&job.args) => Some(index),
+            _ => None,
+        })
+        .collect();
+    let scan_args = |index: usize| match &prepared[index] {
+        Prepared::Scan(job) => &job.args,
+        Prepared::Done(_) => unreachable!("only scan jobs are indexed"),
+    };
+    let work: f64 = eligible
+        .iter()
+        .map(|&index| (scan_args(index).max_scan * scan_args(index).de_sim.len()) as f64)
+        .sum();
+    let mut anchors: Vec<Option<Option<Array1<i64>>>> = vec![None; prepared.len()];
+    if work >= min_work {
+        let jobs: Vec<&ScanArgs> = eligible.iter().map(|&index| scan_args(index)).collect();
+        for (index, anchor) in eligible.iter().zip(scanner.scan_batch(&jobs, ti)) {
+            anchors[*index] = Some(anchor);
+        }
+    }
+    let cpu: Vec<usize> = prepared
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| match item {
+            Prepared::Scan(_) if anchors[index].is_none() => Some(index),
+            _ => None,
+        })
+        .collect();
+    let cpu_anchors: Vec<Option<Array1<i64>>> = match pool {
+        Some(pool) => pool.install(|| cpu.par_iter().map(|&index| scan_args(index).scan_cpu(ti)).collect()),
+        None => cpu.iter().map(|&index| scan_args(index).scan_cpu(ti)).collect(),
+    };
+    for (index, anchor) in cpu.into_iter().zip(cpu_anchors) {
+        anchors[index] = Some(anchor);
+    }
+
+    let finish = |(node, item, anchor): (usize, Prepared, Option<Option<Array1<i64>>>)| match item {
+        Prepared::Done(result) => result,
+        Prepared::Scan(job) => finish_node(
+            job,
+            anchor.expect("every scan job has an anchor"),
+            node,
+            ti,
+            ti_shape,
+            u_fallback,
+            metric_kinds,
+            finite_all,
+            ti_has_nan,
+        ),
+    };
+    let items: Vec<_> = ready
+        .iter()
+        .copied()
+        .zip(prepared)
+        .zip(anchors)
+        .map(|((node, item), anchor)| (node, item, anchor))
+        .collect();
+    match pool {
+        Some(pool) => pool.install(|| items.into_par_iter().map(finish).collect()),
+        None => items.into_iter().map(finish).collect(),
+    }
+}
+
 /// Run one complete MPS simulation with a deterministic scheduler.
 ///
 /// Python supplies the simulation path and per-node random values so seeded
@@ -694,10 +1091,12 @@ fn simulate_node(
 /// * `p_norm` – Lp or variation exponent per variable.
 /// * `threshold` – DSBC when nonpositive; strict DS threshold otherwise.
 /// * `scan_fraction` – Fraction of full TI examined per node.
-/// * `distance_power` – Spatial event-weight exponent.
-/// * `cond_weight` – Conditioning-event weight multiplier.
+/// * `distance_power` – Per-variable spatial event-weight exponents.
+/// * `cond_weight` – Per-variable conditioning-event weight multipliers.
 /// * `partial_boundary` – Select partial instead of strict-first geometry.
 /// * `num_threads` – Size of the one simulation-local Rayon pool.
+/// * `post_pass` – Post-processing round: every in-bounds cell is a neighbour
+///   and non-conditioned values at each node are erased and re-simulated.
 ///
 /// # Returns
 ///
@@ -724,10 +1123,11 @@ pub fn simulate_engine(
     p_norm: ArrayView1<'_, f64>,
     threshold: f64,
     scan_fraction: f64,
-    distance_power: f64,
-    cond_weight: f64,
+    distance_power: ArrayView1<'_, f64>,
+    cond_weight: ArrayView1<'_, f64>,
     partial_boundary: bool,
     num_threads: usize,
+    post_pass: bool,
 ) -> Result<SimulationOutput, String> {
     let variable_count = ti.nrows();
     let ti_size = ti_shape.iter().product::<i64>() as usize;
@@ -749,6 +1149,8 @@ pub fn simulate_engine(
         || has_nan.len() != variable_count
         || d_max.len() != variable_count
         || p_norm.len() != variable_count
+        || distance_power.len() != variable_count
+        || cond_weight.len() != variable_count
     {
         return Err("inconsistent MPS simulation-engine array shapes".to_owned());
     }
@@ -768,6 +1170,7 @@ pub fn simulate_engine(
         conditioned,
         n_neighbors,
         max_radius,
+        post_pass,
     );
     let level_count = cache
         .iter()
@@ -801,11 +1204,16 @@ pub fn simulate_engine(
     let mut fields = initial_fields.to_owned();
     let mut strict_fallback_count = 0_usize;
     let mut collapsed_lag_count = 0_usize;
+    #[cfg(feature = "gpu")]
+    let mut gpu = crate::mps_gpu::GpuScanner::from_env(ti, ti_shape, metric_kinds);
+    #[cfg(feature = "gpu")]
+    let gpu_min_work = crate::mps_gpu::min_level_work();
     for ready in &levels {
-        let calculate = |node: &usize| {
-            simulate_node(
-                *node,
-                &cache[*node],
+        #[cfg(feature = "gpu")]
+        if let Some(scanner) = gpu.as_mut() {
+            let results = run_level_gpu(
+                ready,
+                &cache,
                 fields.view(),
                 ti,
                 ti_shape,
@@ -827,13 +1235,53 @@ pub fn simulate_engine(
                 partial_boundary,
                 &finite_all,
                 ti_has_nan,
-            )
-        };
-        let results: Vec<NodeResult> = if let Some(pool) = &pool {
-            pool.install(|| ready.par_iter().map(calculate).collect())
-        } else {
-            ready.iter().map(calculate).collect()
-        };
+                post_pass,
+                pool.as_ref(),
+                scanner,
+                gpu_min_work,
+            );
+            for result in results {
+                strict_fallback_count += result.strict_fallback_count;
+                collapsed_lag_count += result.collapsed_lag_count;
+                for (variable, value) in result.values {
+                    if value.is_nan() {
+                        return Err(format!(
+                            "simulation produced NaN for variable {variable} at flat node {}",
+                            result.flat
+                        ));
+                    }
+                    fields[(variable, result.flat)] = value;
+                }
+            }
+            continue;
+        }
+        let results = run_level(
+            ready,
+            &cache,
+            fields.view(),
+            ti,
+            ti_shape,
+            sim_shape,
+            path,
+            lag_matrices,
+            u_start,
+            u_fallback,
+            conditioned,
+            variable_weights,
+            metric_kinds,
+            has_nan,
+            d_max,
+            p_norm,
+            threshold,
+            scan_fraction,
+            distance_power,
+            cond_weight,
+            partial_boundary,
+            &finite_all,
+            ti_has_nan,
+            post_pass,
+            pool.as_ref(),
+        );
         for result in results {
             strict_fallback_count += result.strict_fallback_count;
             collapsed_lag_count += result.collapsed_lag_count;
@@ -849,6 +1297,11 @@ pub fn simulate_engine(
         }
     }
 
+    #[cfg(feature = "gpu")]
+    if let Some(scanner) = &gpu {
+        scanner.report();
+    }
+    crate::mps_f32_probe::report_diag();
     Ok(SimulationOutput {
         fields,
         strict_fallback_count,
@@ -885,10 +1338,11 @@ mod tests {
             array![1.0].view(),
             0.0,
             1.0,
-            0.0,
-            1.0,
+            array![0.0].view(),
+            array![1.0].view(),
             false,
             num_threads,
+            false,
         )
         .expect("valid fixture")
     }
@@ -957,12 +1411,45 @@ mod tests {
             array![2.0].view(),
             1.0,
             1.0,
-            0.0,
-            1.0,
+            array![0.0].view(),
+            array![1.0].view(),
             false,
             1,
+            false,
         )
         .expect("valid variation fixture");
         assert_eq!(output.fields[(0, 1)], 6.0);
+    }
+
+    #[test]
+    fn engine_rejects_mismatched_per_variable_weight_lengths() {
+        // One variable, but two distance_power entries.
+        let result = simulate_engine(
+            array![[0.0, 1.0, 1.0, 0.0]].view(),
+            array![4_i64].view(),
+            array![[0.0, f64::NAN, f64::NAN]].view(),
+            array![[1_u8, 0, 0]].view(),
+            array![3_i64].view(),
+            array![[1_i64], [2_i64]].view(),
+            Array3::<f64>::zeros((0, 1, 1)).view(),
+            array![0.0, 0.5].view(),
+            array![[0.25], [0.75]].view(),
+            array![[-1_i64], [1_i64]].view(),
+            array![1_i64].view(),
+            array![f64::NAN].view(),
+            array![1.0].view(),
+            array![0_i64].view(),
+            array![0_u8].view(),
+            array![1.0].view(),
+            array![1.0].view(),
+            0.0,
+            1.0,
+            array![0.0, 0.0].view(),
+            array![1.0].view(),
+            false,
+            1,
+            false,
+        );
+        assert!(result.is_err());
     }
 }

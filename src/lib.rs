@@ -18,6 +18,9 @@ pub mod field;
 pub mod krige;
 pub mod mps;
 pub mod mps_engine;
+#[cfg(feature = "gpu")]
+mod mps_gpu;
+mod mps_f32_probe;
 mod short_vec;
 pub mod variogram;
 
@@ -485,6 +488,7 @@ mod gstools_core {
         start: usize,
         max_scan: usize,
         threshold: f64,
+        positions: Option<PyReadonlyArray1<i64>>,
         de_sim: PyReadonlyArray1<f64>,
         ti_flat: PyReadonlyArray1<f64>,
         ti_strides: PyReadonlyArray1<i64>,
@@ -497,6 +501,7 @@ mod gstools_core {
             start,
             max_scan,
             threshold,
+            positions.as_ref().map(|array| array.as_array()),
             de_sim.as_array(),
             ti_flat.as_array(),
             ti_strides.as_array(),
@@ -515,6 +520,7 @@ mod gstools_core {
         start: usize,
         max_scan: usize,
         threshold: f64,
+        positions: Option<PyReadonlyArray1<i64>>,
         ti_flat: PyReadonlyArray2<f64>,
         ti_strides: PyReadonlyArray1<i64>,
         active_ti_rows: PyReadonlyArray1<i64>,
@@ -536,6 +542,7 @@ mod gstools_core {
             start,
             max_scan,
             threshold,
+            positions.as_ref().map(|array| array.as_array()),
             ti_flat.as_array(),
             ti_strides.as_array(),
             active_ti_rows.as_array(),
@@ -577,10 +584,11 @@ mod gstools_core {
         p_norm: PyReadonlyArray1<f64>,
         threshold: f64,
         scan_fraction: f64,
-        distance_power: f64,
-        cond_weight: f64,
+        distance_power: PyReadonlyArray1<f64>,
+        cond_weight: PyReadonlyArray1<f64>,
         partial_boundary: bool,
         num_threads: usize,
+        post_pass: bool,
     ) -> PyResult<MpsSimulationPyOutput<'py>> {
         // Own the arrays before detaching so Python code may run concurrently
         // without being able to mutate buffers borrowed by the Rust engine.
@@ -604,6 +612,8 @@ mod gstools_core {
         let has_nan = has_nan.as_array().to_owned();
         let d_max = d_max.as_array().to_owned();
         let p_norm = p_norm.as_array().to_owned();
+        let distance_power = distance_power.as_array().to_owned();
+        let cond_weight = cond_weight.as_array().to_owned();
 
         let output = py
             .detach(move || {
@@ -627,10 +637,11 @@ mod gstools_core {
                     p_norm.view(),
                     threshold,
                     scan_fraction,
-                    distance_power,
-                    cond_weight,
+                    distance_power.view(),
+                    cond_weight.view(),
                     partial_boundary,
                     num_threads,
+                    post_pass,
                 )
             })
             .map_err(PyValueError::new_err)?;

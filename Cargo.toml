@@ -31,12 +31,17 @@ codegen-units = 1
 [features]
 default = ["extension-module"]
 extension-module = ["pyo3/extension-module"]
+# Experimental wgpu backend for the MPS TI scan (runtime opt-in: GSTOOLS_MPS_GPU=1).
+gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
 
 [dependencies]
 pyo3 = { version = "0.28", features = ["abi3-py38"] }
 numpy = "0.28"
 ndarray = { version = "0.17", features = ["rayon", "approx"] }
 rayon = "1.10"
+wgpu = { version = "30", optional = true }
+pollster = { version = "1", optional = true }
+bytemuck = { version = "1", optional = true }
 
 [dev-dependencies]
 criterion = { version = "0.8", features = ["html_reports"] }
